@@ -18,8 +18,15 @@ jobs:
           import android.database.Cursor;
           import android.net.Uri;
           import android.os.Bundle;
-          import android.provider.DocumentsContract;
-          import android.provider.DocumentsContract.Document;
+          import android.provider.Settings;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.os.storage.StorageManager;
+          import android.os.storage.StorageVolume;
+          import android.app.AlertDialog;
+          import java.io.File;
+          import java.util.LinkedHashSet;
+          import java.util.HashSet;
           import android.view.View;
           import android.view.ViewGroup;
           import android.webkit.JavascriptInterface;
@@ -30,7 +37,6 @@ jobs:
           import org.json.JSONObject;
 
           public class FolderActivity extends MainActivity {
-              private static final int PICK = 7001;
               private WebView web;
 
               @Override
@@ -58,63 +64,102 @@ jobs:
               public class Folder {
                   @JavascriptInterface
                   public void pick() {
-                      runOnUiThread(() -> {
-                          try {
-                              Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-                              i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                      | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-                              startActivityForResult(i, PICK);
-                          } catch (Exception e) {
-                              Toast.makeText(FolderActivity.this,
-                                      "لا يوجد منتقي مجلدات على هذا الجهاز", Toast.LENGTH_LONG).show();
-                          }
-                      });
+                      runOnUiThread(() -> start());
                   }
               }
 
-              @Override
-              protected void onActivityResult(int request, int result, Intent data) {
-                  if (request != PICK) {
-                      super.onActivityResult(request, result, data);
+              private boolean open(String action, boolean own) {
+                  try {
+                      Intent i = new Intent(action);
+                      if (own) i.setData(Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                      return true;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              private void start() {
+                  if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                      Toast.makeText(this, "فعّل الوصول إلى كل الملفات ثم ارجع واضغط Import USB",
+                              Toast.LENGTH_LONG).show();
+                      if (open(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, true)) return;
+                      if (open(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION, false)) return;
+                  }
+                  if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT < 30
+                          && checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE") != 0) {
+                      requestPermissions(new String[] { "android.permission.READ_EXTERNAL_STORAGE" }, 7002);
                       return;
                   }
-                  if (result != RESULT_OK || data == null || data.getData() == null) return;
-                  final Uri tree = data.getData();
-                  try {
-                      getContentResolver().takePersistableUriPermission(
-                              tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                  } catch (Exception ignored) { }
-                  new Thread(() -> scan(tree)).start();
+                  Toast.makeText(this, "جاري البحث في USB...", Toast.LENGTH_LONG).show();
+                  new Thread(() -> scan()).start();
               }
 
-              private void scan(Uri tree) {
+              private LinkedHashSet<String> roots() {
+                  LinkedHashSet<String> r = new LinkedHashSet<>();
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      for (StorageVolume v : getSystemService(StorageManager.class).getStorageVolumes()) {
+                          File d = v.getDirectory();
+                          if (d != null) r.add(d.getPath());
+                      }
+                  }
+                  for (File f : getExternalFilesDirs(null)) {
+                      if (f == null) continue;
+                      int i = f.getPath().indexOf("/Android/");
+                      if (i > 0) r.add(f.getPath().substring(0, i));
+                  }
+                  for (String base : new String[] { "/storage", "/mnt/media_rw", "/mnt/usb", "/mnt/usb_storage" }) {
+                      File[] kids = new File(base).listFiles();
+                      if (kids == null) continue;
+                      for (File k : kids) {
+                          String n = k.getName();
+                          if (k.isDirectory() && !n.equals("self") && !n.equals("emulated")) r.add(k.getPath());
+                      }
+                  }
+                  return r;
+              }
+
+              private void scan() {
                   final JSONArray list = new JSONArray();
-                  ArrayDeque<String> dirs = new ArrayDeque<>();
-                  dirs.add(DocumentsContract.getTreeDocumentId(tree));
-                  String[] cols = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
-                          Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE };
-                  while (!dirs.isEmpty()) {
-                      Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirs.poll());
-                      try (Cursor c = getContentResolver().query(children, cols, null, null, null)) {
-                          while (c != null && c.moveToNext()) {
-                              String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
-                              if (name == null || name.startsWith(".")) continue;
-                              if (Document.MIME_TYPE_DIR.equals(mime)) {
-                                  dirs.add(id);
-                              } else if ((mime != null && mime.startsWith("video/"))
-                                      || name.toLowerCase().matches(".*\\.(mp4|mkv|avi|mov|webm|m4v|ts)$")) {
-                                  JSONObject o = new JSONObject();
-                                  o.put("name", name);
-                                  o.put("path", id);
-                                  o.put("size", c.getLong(3));
-                                  o.put("url", DocumentsContract.buildDocumentUriUsingTree(tree, id).toString());
-                                  list.put(o);
+                  final StringBuilder report = new StringBuilder();
+                  HashSet<String> seen = new HashSet<>();
+                  for (String root : roots()) {
+                      int before = list.length();
+                      boolean readable = new File(root).listFiles() != null;
+                      ArrayDeque<File> dirs = new ArrayDeque<>();
+                      dirs.add(new File(root));
+                      int visited = 0;
+                      while (!dirs.isEmpty() && visited++ < 20000) {
+                          File[] kids = dirs.poll().listFiles();
+                          if (kids == null) continue;
+                          for (File f : kids) {
+                              String name = f.getName();
+                              if (name.startsWith(".")) continue;
+                              if (f.isDirectory()) {
+                                  if (!name.equals("Android")) dirs.add(f);
+                              } else if (name.toLowerCase().matches(".*\\.(mp4|mkv|avi|mov|webm|m4v|ts|mpg|mpeg|wmv)$")
+                                      && seen.add(name + "|" + f.length())) {
+                                  try {
+                                      JSONObject o = new JSONObject();
+                                      o.put("name", name);
+                                      o.put("path", f.getPath());
+                                      o.put("size", f.length());
+                                      o.put("url", Uri.fromFile(f).toString());
+                                      list.put(o);
+                                  } catch (Exception ignored) { }
                               }
                           }
-                      } catch (Exception ignored) { }
+                      }
+                      report.append(root).append(readable ? " : " + (list.length() - before) : " : X").append('\n');
                   }
-                  runOnUiThread(() -> web.evaluateJavascript(
-                          "window.onSKNFolder&&window.onSKNFolder(" + list + ")", null));
+                  runOnUiThread(() -> {
+                      web.evaluateJavascript("window.onSKNFolder&&window.onSKNFolder(" + list + ")", null);
+                      new AlertDialog.Builder(this)
+                              .setTitle("USB : " + list.length())
+                              .setMessage(report.toString())
+                              .setPositiveButton("OK", null)
+                              .show();
+                  });
               }
           }
           EOF
